@@ -1,0 +1,582 @@
+import React, { useState, useRef, useEffect } from 'react';
+import { Upload, Download, Image as ImageIcon, Move, ZoomIn, Grid, RotateCw, Check, Info, Sparkles, Wand2, Loader2, Undo2 } from 'lucide-react';
+
+export default function App() {
+  const [image, setImage] = useState(null);
+  const [selectedSize, setSelectedSize] = useState('1.5');
+  const [scale, setScale] = useState(1);
+  const [position, setPosition] = useState({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+  const [dragStart, setDragStart] = useState({ x: 0, y: 0 });
+  const [generatedPreview, setGeneratedPreview] = useState(null);
+  const [activeTab, setActiveTab] = useState('edit'); // 'edit', 'ai', 'print'
+  
+  // AI State
+  const [aiPrompt, setAiPrompt] = useState('');
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [aiError, setAiError] = useState(null);
+  
+  // History State for Undo
+  const [history, setHistory] = useState([]);
+
+  const canvasRef = useRef(null);
+  const printCanvasRef = useRef(null);
+
+  // ขนาดมาตรฐาน (หน่วยเป็น mm, แปลงเป็น pixel ratio สำหรับ canvas)
+  const PRESETS = {
+    '1': { name: '1 นิ้ว', width: 25, height: 32, label: 'ติดบัตรนักเรียน/ใบสมัคร' },
+    '1.5': { name: '1.5 นิ้ว', width: 30, height: 40, label: 'ราชการ/สมัครงานทั่วไป' },
+    '2': { name: '2 นิ้ว', width: 40, height: 50, label: 'เอกสารสำคัญ' },
+    'visa': { name: 'Visa (2x2")', width: 50, height: 50, label: 'วีซ่าอเมริกา/อินเดีย' },
+    'passport': { name: 'Passport', width: 35, height: 45, label: 'หนังสือเดินทาง' },
+  };
+
+  const handleImageUpload = (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        const img = new Image();
+        img.onload = () => {
+          setImage(img);
+          setScale(1);
+          setPosition({ x: 0, y: 0 });
+          setHistory([]); // Clear history on new upload
+          setActiveTab('edit');
+        };
+        img.src = event.target.result;
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  // จัดการการวาดรูปลง Canvas เพื่อ Crop
+  useEffect(() => {
+    if (!image || !canvasRef.current) return;
+
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d');
+    const preset = PRESETS[selectedSize];
+    
+    // ตั้งค่า Canvas ให้ละเอียด (High DPI)
+    const displayWidth = 300;
+    const aspectRatio = preset.width / preset.height;
+    const displayHeight = displayWidth / aspectRatio;
+    
+    canvas.width = displayWidth * 2; // Internal resolution
+    canvas.height = displayHeight * 2;
+    canvas.style.width = `${displayWidth}px`;
+    canvas.style.height = `${displayHeight}px`;
+
+    // Clear background
+    ctx.fillStyle = '#f0f0f0';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Draw Image
+    ctx.save();
+    // Center logic
+    const centerX = canvas.width / 2;
+    const centerY = canvas.height / 2;
+    
+    ctx.translate(centerX + position.x, centerY + position.y);
+    ctx.scale(scale, scale);
+    
+    // Draw image centered
+    ctx.drawImage(image, -image.width / 2, -image.height / 2);
+    ctx.restore();
+
+    // Draw Overlay Guide (Grid) for Edit Mode only
+    if (activeTab === 'edit' || activeTab === 'ai') {
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(canvas.width / 2, 0);
+        ctx.lineTo(canvas.width / 2, canvas.height);
+        ctx.moveTo(0, canvas.height * 0.4); // Eye level guide approx
+        ctx.lineTo(canvas.width, canvas.height * 0.4);
+        ctx.stroke();
+    }
+
+  }, [image, selectedSize, scale, position, activeTab]);
+
+  // ฟังก์ชันสร้างแผ่นพิมพ์ 4x6
+  const generatePrintSheet = () => {
+    if (!image) return;
+    
+    const preset = PRESETS[selectedSize];
+    const printCanvas = document.createElement('canvas');
+    const ctx = printCanvas.getContext('2d');
+
+    // 4x6 นิ้ว ที่ 300 DPI
+    const DPI = 300;
+    const SHEET_WIDTH = 4 * DPI;  // 1200 px
+    const SHEET_HEIGHT = 6 * DPI; // 1800 px
+
+    printCanvas.width = SHEET_WIDTH;
+    printCanvas.height = SHEET_HEIGHT;
+
+    // เติมพื้นหลังสีขาว
+    ctx.fillStyle = 'white';
+    ctx.fillRect(0, 0, SHEET_WIDTH, SHEET_HEIGHT);
+
+    // คำนวณขนาดรูปเดี่ยวบนกระดาษ (แปลง mm เป็น px ที่ 300dpi)
+    // 1 inch = 25.4mm
+    const mmToPx = (mm) => (mm / 25.4) * DPI;
+    const photoW = mmToPx(preset.width);
+    const photoH = mmToPx(preset.height);
+    const gap = mmToPx(2); // เว้นระยะ 2mm
+
+    // ดึงรูปที่ Crop แล้วมาจาก Canvas หลัก
+    const sourceCanvas = canvasRef.current;
+    
+    // คำนวณจำนวนแถวและคอลัมน์
+    const cols = Math.floor((SHEET_WIDTH - gap) / (photoW + gap));
+    const rows = Math.floor((SHEET_HEIGHT - gap) / (photoH + gap));
+    
+    // คำนวณ Margin เริ่มต้นเพื่อให้กึ่งกลาง
+    const startX = (SHEET_WIDTH - (cols * photoW + (cols - 1) * gap)) / 2;
+    const startY = (SHEET_HEIGHT - (rows * photoH + (rows - 1) * gap)) / 2;
+
+    // วนลูปวาดรูป
+    for (let i = 0; i < rows; i++) {
+      for (let j = 0; j < cols; j++) {
+        const x = startX + j * (photoW + gap);
+        const y = startY + i * (photoH + gap);
+        
+        ctx.drawImage(sourceCanvas, 0, 0, sourceCanvas.width, sourceCanvas.height, x, y, photoW, photoH);
+        
+        // วาดเส้นตัดบางๆ (Cut marks)
+        ctx.strokeStyle = '#ddd';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x, y, photoW, photoH);
+      }
+    }
+
+    setGeneratedPreview(printCanvas.toDataURL('image/jpeg', 0.9));
+    setActiveTab('print');
+  };
+
+  const handleDownload = () => {
+    if (!generatedPreview) return;
+    const link = document.createElement('a');
+    link.download = `IDPhoto-${PRESETS[selectedSize].name}-4x6.jpg`;
+    link.href = generatedPreview;
+    link.click();
+  };
+
+  // Undo Function
+  const handleUndo = () => {
+    if (history.length === 0) return;
+    
+    // Get the last image from history
+    const prevSrc = history[history.length - 1];
+    
+    // Create new image object from previous source
+    const img = new Image();
+    img.onload = () => {
+      setImage(img);
+      // Remove the last entry from history
+      setHistory(prev => prev.slice(0, -1));
+      // Reset position/scale might be good, or keep current? 
+      // Keeping current is usually better for UX if they just changed the image content.
+    };
+    img.src = prevSrc;
+  };
+
+  // AI Generation Function
+  const handleAIGenerate = async () => {
+    if (!aiPrompt.trim()) return;
+    
+    setIsGenerating(true);
+    setAiError(null);
+    
+    try {
+        // 1. Get current visible image from canvas as reference
+        const canvas = canvasRef.current;
+        // Convert to base64 without prefix
+        const base64Data = canvas.toDataURL('image/png').split(',')[1];
+        
+        const apiKey = ""; // Runtime will provide this
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image-preview:generateContent?key=${apiKey}`;
+        
+        // Improve prompt for ID photo context
+        const enhancedPrompt = `Edit this ID photo: ${aiPrompt}. Keep the person's identity and face exactly the same. Maintain professional ID photo lighting and quality. High resolution, photorealistic.`;
+
+        const payload = {
+            contents: [{
+                parts: [
+                    { text: enhancedPrompt },
+                    { inlineData: { mimeType: "image/png", data: base64Data } }
+                ]
+            }],
+            generationConfig: {
+                responseModalities: ["IMAGE"]
+            }
+        };
+
+        const response = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        
+        if (!response.ok) throw new Error('AI Generation failed');
+
+        const data = await response.json();
+        
+        // Extract Image
+        const aiImageBase64 = data.candidates?.[0]?.content?.parts?.find(p => p.inlineData)?.inlineData?.data;
+        
+        if (aiImageBase64) {
+            // Save current image to history before updating (Limit to last 5 steps to save memory)
+            setHistory(prev => [...prev, image.src].slice(-5));
+
+            const newImg = new Image();
+            newImg.onload = () => {
+                setImage(newImg);
+                // Reset position since AI gives a new full frame
+                setScale(1); 
+                setPosition({x:0, y:0});
+                setAiPrompt('');
+            };
+            newImg.src = `data:image/png;base64,${aiImageBase64}`;
+        } else {
+            throw new Error("No image generated by AI");
+        }
+
+    } catch (err) {
+        console.error(err);
+        setAiError("เกิดข้อผิดพลาดในการสร้างรูปภาพ กรุณาลองใหม่อีกครั้ง");
+    } finally {
+        setIsGenerating(false);
+    }
+  };
+
+  // Quick Prompts
+  const applyQuickPrompt = (prompt) => {
+      setAiPrompt(prompt);
+  };
+
+  // Mouse/Touch Handlers for Dragging
+  const handlePointerDown = (e) => {
+    setIsDragging(true);
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+    setDragStart({ x: clientX - position.x, y: clientY - position.y });
+  };
+
+  const handlePointerMove = (e) => {
+    if (!isDragging) return;
+    e.preventDefault();
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+    setPosition({
+      x: clientX - dragStart.x,
+      y: clientY - dragStart.y
+    });
+  };
+
+  const handlePointerUp = () => {
+    setIsDragging(false);
+  };
+
+  return (
+    <div className="min-h-screen bg-gray-50 text-gray-800 font-sans pb-10">
+      {/* Header */}
+      <div className="bg-blue-600 text-white p-4 shadow-md sticky top-0 z-10">
+        <div className="max-w-md mx-auto flex items-center gap-2">
+          <ImageIcon className="w-6 h-6" />
+          <h1 className="text-xl font-bold">ID Photo Maker (แอพทำรูปติดบัตร)</h1>
+        </div>
+      </div>
+
+      <div className="max-w-md mx-auto p-4 space-y-6">
+        
+        {/* Step 1: Upload */}
+        {!image ? (
+          <div className="bg-white rounded-xl shadow-sm p-8 text-center border-2 border-dashed border-blue-200 hover:border-blue-400 transition-colors cursor-pointer relative mt-8">
+            <input 
+              type="file" 
+              accept="image/*" 
+              onChange={handleImageUpload} 
+              className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+            />
+            <div className="flex flex-col items-center gap-3">
+              <div className="bg-blue-50 p-4 rounded-full text-blue-500">
+                <Upload size={32} />
+              </div>
+              <h3 className="text-lg font-semibold text-gray-700">อัปโหลดรูปถ่ายหน้าตรง</h3>
+              <p className="text-sm text-gray-400">รองรับไฟล์ JPG, PNG</p>
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* Control Tabs */}
+            <div className="flex bg-white rounded-lg p-1 shadow-sm border border-gray-100">
+              <button 
+                onClick={() => setActiveTab('edit')}
+                className={`flex-1 py-2 text-sm font-medium rounded-md transition-all flex items-center justify-center gap-2
+                  ${activeTab === 'edit' ? 'bg-blue-600 text-white shadow-sm' : 'text-gray-500 hover:bg-gray-50'}`}
+              >
+                <Move size={16} /> จัดวาง
+              </button>
+              <button 
+                onClick={() => setActiveTab('ai')}
+                className={`flex-1 py-2 text-sm font-medium rounded-md transition-all flex items-center justify-center gap-2
+                  ${activeTab === 'ai' ? 'bg-purple-600 text-white shadow-sm' : 'text-gray-500 hover:bg-gray-50'}`}
+              >
+                <Sparkles size={16} /> AI แต่งรูป
+              </button>
+              <button 
+                onClick={generatePrintSheet}
+                className={`flex-1 py-2 text-sm font-medium rounded-md transition-all flex items-center justify-center gap-2
+                  ${activeTab === 'print' ? 'bg-green-600 text-white shadow-sm' : 'text-gray-500 hover:bg-gray-50'}`}
+              >
+                <Grid size={16} /> แผ่นพิมพ์
+              </button>
+            </div>
+
+            {/* Main Canvas Preview (Visible in Edit and AI mode) */}
+            {(activeTab === 'edit' || activeTab === 'ai') && (
+                <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100 flex flex-col items-center">
+                  <div className="flex justify-between w-full items-center mb-3">
+                    <label className="text-xs font-bold text-gray-400 uppercase tracking-wider">
+                        {activeTab === 'edit' ? 'จัดตำแหน่งรูปภาพ' : 'รูปภาพปัจจุบัน'}
+                    </label>
+                    <div className="text-xs text-blue-600 font-medium bg-blue-50 px-2 py-1 rounded">
+                        {PRESETS[selectedSize].name}
+                    </div>
+                  </div>
+                  
+                  <div 
+                    className={`relative overflow-hidden rounded-lg shadow-inner bg-gray-100 border border-gray-200 touch-none 
+                        ${activeTab === 'edit' ? 'cursor-move ring-2 ring-blue-100' : 'ring-2 ring-purple-100'}`}
+                    onMouseDown={activeTab === 'edit' ? handlePointerDown : undefined}
+                    onMouseMove={activeTab === 'edit' ? handlePointerMove : undefined}
+                    onMouseUp={activeTab === 'edit' ? handlePointerUp : undefined}
+                    onMouseLeave={activeTab === 'edit' ? handlePointerUp : undefined}
+                    onTouchStart={activeTab === 'edit' ? handlePointerDown : undefined}
+                    onTouchMove={activeTab === 'edit' ? handlePointerMove : undefined}
+                    onTouchEnd={activeTab === 'edit' ? handlePointerUp : undefined}
+                  >
+                    <canvas ref={canvasRef} className="block w-full h-full" />
+                    
+                    {/* Loading Overlay for AI */}
+                    {isGenerating && (
+                        <div className="absolute inset-0 bg-white/80 backdrop-blur-sm flex flex-col items-center justify-center text-purple-600 z-10">
+                            <Loader2 size={48} className="animate-spin mb-2" />
+                            <span className="font-semibold animate-pulse">AI กำลังทำงาน...</span>
+                            <span className="text-xs text-gray-500 mt-1">อาจใช้เวลา 5-10 วินาที</span>
+                        </div>
+                    )}
+
+                    {/* Interaction Hint for Edit Mode */}
+                    {!isDragging && activeTab === 'edit' && (
+                      <div className="absolute inset-0 pointer-events-none flex items-center justify-center opacity-30">
+                        <Move size={48} className="text-white drop-shadow-md" />
+                      </div>
+                    )}
+                  </div>
+                  
+                  {activeTab === 'edit' && (
+                    <div className="w-full mt-4 flex items-center gap-3">
+                        <ZoomIn size={18} className="text-gray-400" />
+                        <input 
+                        type="range" 
+                        min="0.1" 
+                        max="3" 
+                        step="0.05" 
+                        value={scale} 
+                        onChange={(e) => setScale(parseFloat(e.target.value))}
+                        className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
+                        />
+                    </div>
+                  )}
+                </div>
+            )}
+
+            {/* EDIT TAB CONTENT */}
+            {activeTab === 'edit' && (
+              <div className="space-y-4 animate-fade-in">
+                <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100">
+                  <label className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-3 block">เลือกขนาดรูป</label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {Object.entries(PRESETS).map(([key, val]) => (
+                      <button
+                        key={key}
+                        onClick={() => setSelectedSize(key)}
+                        className={`p-2 rounded-lg text-sm border transition-all flex flex-col items-center justify-center gap-1
+                          ${selectedSize === key 
+                            ? 'border-blue-600 bg-blue-50 text-blue-700 font-semibold ring-1 ring-blue-100' 
+                            : 'border-gray-200 text-gray-600 hover:border-gray-300'}`}
+                      >
+                        <span>{val.name}</span>
+                        <span className="text-[10px] text-gray-400 font-normal">{val.width}x{val.height}mm</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <button 
+                  onClick={() => setActiveTab('ai')}
+                  className="w-full py-3 bg-white border border-purple-200 text-purple-700 rounded-xl font-bold shadow-sm hover:bg-purple-50 transition-all flex items-center justify-center gap-2"
+                >
+                  <Sparkles size={18} /> อยากแก้ไขรูป? ใช้ AI ช่วยเลย
+                </button>
+
+                <button 
+                  onClick={() => { setImage(null); setGeneratedPreview(null); }}
+                  className="w-full py-3 text-red-500 hover:bg-red-50 rounded-xl transition-all"
+                >
+                  เริ่มใหม่ / เปลี่ยนรูป
+                </button>
+              </div>
+            )}
+
+            {/* AI TAB CONTENT */}
+            {activeTab === 'ai' && (
+                <div className="space-y-4 animate-fade-in">
+                    <div className="bg-white p-4 rounded-xl shadow-sm border border-purple-100">
+                        <div className="flex items-center justify-between mb-3">
+                            <div className="flex items-center gap-2">
+                                <Wand2 className="text-purple-600" size={20} />
+                                <h3 className="font-bold text-gray-700">AI Magic Edit</h3>
+                            </div>
+                        </div>
+                        
+                        {/* Quick Prompts */}
+                        <div className="flex flex-wrap gap-2 mb-4">
+                            {[
+                                { label: 'ทำพื้นหลังขาว', prompt: 'Change background to pure white' },
+                                { label: 'ทำพื้นหลังฟ้า', prompt: 'Change background to standard ID photo blue' },
+                                { label: 'ใส่สูทผู้ชาย', prompt: 'Wear a formal black business suit and tie for men' },
+                                { label: 'ใส่สูทผู้หญิง', prompt: 'Wear a formal black business suit for women' },
+                                { label: 'หน้าเนียน', prompt: 'Retouch face skin to be smooth, remove blemishes' },
+                                { label: 'ปรับแสงสว่าง', prompt: 'Brighten the image, fix lighting' }
+                            ].map((item, idx) => (
+                                <button
+                                    key={idx}
+                                    onClick={() => applyQuickPrompt(item.prompt)}
+                                    disabled={isGenerating}
+                                    className="text-xs px-3 py-1.5 bg-purple-50 text-purple-700 rounded-full border border-purple-100 hover:bg-purple-100 transition-colors"
+                                >
+                                    {item.label}
+                                </button>
+                            ))}
+                        </div>
+
+                        {/* Custom Prompt Input */}
+                        <div className="relative">
+                            <textarea
+                                value={aiPrompt}
+                                onChange={(e) => setAiPrompt(e.target.value)}
+                                placeholder="พิมพ์สิ่งที่ต้องการแก้ไข... (เช่น เปลี่ยนเสื้อเป็นสีขาว)"
+                                className="w-full p-3 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 focus:border-transparent outline-none resize-none h-24"
+                                disabled={isGenerating}
+                            />
+                        </div>
+                        
+                        {aiError && (
+                            <div className="text-red-500 text-xs mt-2 bg-red-50 p-2 rounded">
+                                {aiError}
+                            </div>
+                        )}
+
+                        <div className="flex gap-2 mt-3">
+                            <button 
+                                onClick={handleAIGenerate}
+                                disabled={!aiPrompt.trim() || isGenerating}
+                                className={`flex-1 py-2.5 rounded-lg font-bold text-white transition-all flex items-center justify-center gap-2
+                                    ${!aiPrompt.trim() || isGenerating 
+                                        ? 'bg-gray-300 cursor-not-allowed' 
+                                        : 'bg-gradient-to-r from-purple-600 to-indigo-600 shadow-md hover:shadow-lg'}`}
+                            >
+                                {isGenerating ? 'กำลังสร้าง...' : 'สร้างรูปใหม่ด้วย AI'}
+                            </button>
+                            
+                            {/* Undo Button */}
+                            {history.length > 0 && (
+                                <button
+                                    onClick={handleUndo}
+                                    disabled={isGenerating}
+                                    className="px-4 py-2.5 bg-gray-100 text-gray-600 rounded-lg hover:bg-gray-200 transition-colors flex items-center justify-center gap-2 border border-gray-200"
+                                    title="ย้อนกลับ (Undo)"
+                                >
+                                    <Undo2 size={20} />
+                                    <span className="text-xs font-medium hidden sm:inline">ย้อนกลับ</span>
+                                </button>
+                            )}
+                        </div>
+                    </div>
+
+                    <div className="flex gap-2">
+                        <button 
+                            onClick={() => setActiveTab('edit')}
+                            disabled={isGenerating}
+                            className="flex-1 py-3 bg-gray-100 text-gray-600 rounded-xl font-medium hover:bg-gray-200 transition-all"
+                        >
+                            กลับไปจัดวาง
+                        </button>
+                        <button 
+                            onClick={generatePrintSheet}
+                            disabled={isGenerating}
+                            className="flex-1 py-3 bg-green-600 text-white rounded-xl font-bold shadow-lg shadow-green-200 transition-all flex items-center justify-center gap-2 hover:bg-green-700"
+                        >
+                            <Check size={18} /> เสร็จสิ้น
+                        </button>
+                    </div>
+                </div>
+            )}
+
+            {/* Print Preview Mode */}
+            {activeTab === 'print' && generatedPreview && (
+              <div className="space-y-5 animate-fade-in">
+                <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100 text-center">
+                  <label className="text-xs font-bold text-green-600 uppercase tracking-wider mb-3 block flex items-center justify-center gap-1">
+                    <Check size={14} /> พร้อมดาวน์โหลด
+                  </label>
+                  
+                  <div className="relative inline-block shadow-lg border-4 border-white rounded-sm overflow-hidden mb-4">
+                    <img src={generatedPreview} alt="Print Preview" className="max-w-full h-auto" />
+                    <div className="absolute bottom-2 right-2 bg-black/50 text-white text-[10px] px-2 py-1 rounded">
+                      ขนาด 4x6 นิ้ว (4R)
+                    </div>
+                  </div>
+
+                  <p className="text-sm text-gray-600 mb-4">
+                    รูปนี้ถูกจัดเรียงบนกระดาษขนาด 4x6 นิ้ว (4R)<br/>
+                    คุณสามารถนำไฟล์นี้ไปสั่งอัดรูปที่ร้านได้ทันที (ราคาแผ่นละ 3-5 บาท)
+                  </p>
+
+                  <button 
+                    onClick={handleDownload}
+                    className="w-full py-3 bg-green-600 hover:bg-green-700 text-white rounded-xl font-bold shadow-lg shadow-green-200 transition-all flex items-center justify-center gap-2"
+                  >
+                    <Download size={20} /> ดาวน์โหลดไฟล์ (JPG)
+                  </button>
+                  
+                  <button 
+                    onClick={() => setActiveTab('edit')}
+                    className="mt-4 text-sm text-gray-500 hover:text-gray-700"
+                  >
+                    กลับไปแก้ไข
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+      
+      <style>{`
+        @keyframes fade-in {
+          from { opacity: 0; transform: translateY(10px); }
+          to { opacity: 1; transform: translateY(0); }
+        }
+        .animate-fade-in {
+          animation: fade-in 0.3s ease-out forwards;
+        }
+      `}</style>
+    </div>
+  );
+}
